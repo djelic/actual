@@ -149,6 +149,100 @@ describe('API budget import/export', () => {
     }
   });
 
+  // apis: importBudget, getRules
+  test('importBudget (ynab5) learns one category rule for a payee used in several accounts and keeps YNAB categories', async () => {
+    const txn = (
+      id: string,
+      account_id: string,
+      date: string,
+      category_id = 'cat-vacation',
+    ) => ({
+      id,
+      account_id,
+      date,
+      amount: -10000,
+      payee_id: 'payee-ac',
+      category_id,
+      cleared: 'cleared',
+      approved: true,
+      deleted: false,
+    });
+    const ynabBudget = {
+      name: 'ynab5-shared-payee',
+      accounts: [
+        { id: 'acct-a', name: 'Account A', on_budget: true, closed: false },
+        { id: 'acct-b', name: 'Account B', on_budget: true, closed: false },
+        { id: 'acct-c', name: 'Account C', on_budget: true, closed: false },
+      ].map(a => ({ ...a, deleted: false })),
+      category_groups: [
+        { id: 'grp-fun', name: 'Fun', hidden: false, deleted: false },
+      ],
+      categories: [
+        {
+          id: 'cat-vacation',
+          category_group_id: 'grp-fun',
+          name: 'Vacation',
+          hidden: false,
+          deleted: false,
+        },
+        {
+          id: 'cat-food',
+          category_group_id: 'grp-fun',
+          name: 'Food',
+          hidden: false,
+          deleted: false,
+        },
+      ],
+      payees: [{ id: 'payee-ac', name: 'AC Austria', deleted: false }],
+      // 3+ per account so each learns the rule on its own; dates within 180
+      // days of the test clock's today (2017-01-01) or learning ignores them
+      transactions: [
+        txn('a1', 'acct-a', '2016-12-01'),
+        txn('a2', 'acct-a', '2016-12-02'),
+        txn('a3', 'acct-a', '2016-12-03'),
+        txn('b1', 'acct-b', '2016-12-04'),
+        txn('b2', 'acct-b', '2016-12-05'),
+        txn('b3', 'acct-b', '2016-12-06'),
+        // Imported after the rule is learned; must keep its own category
+        txn('c1', 'acct-c', '2016-12-07', 'cat-food'),
+      ],
+      subtransactions: [],
+      scheduled_transactions: [],
+      scheduled_subtransactions: [],
+      months: [],
+    };
+
+    const { id } = await api.importBudget(
+      new TextEncoder().encode(
+        JSON.stringify({ data: { budget: ynabBudget } }),
+      ),
+      { type: 'ynab5', filename: 'budget.json' },
+    );
+    importedBudgetIds.add(id);
+
+    const [payee] = (await api.getPayees()).filter(
+      p => p.name === 'AC Austria',
+    );
+    const categoryRules = (await api.getRules()).filter(rule =>
+      rule.conditions.some(c => c.field === 'payee' && c.value === payee.id),
+    );
+    expect(categoryRules).toHaveLength(1);
+
+    const food = (await api.getCategories()).find(c => c.name === 'Food');
+    const accountC = (await api.getAccounts()).find(
+      a => a.name === 'Account C',
+    );
+    if (!accountC) {
+      throw new Error('Account C not found');
+    }
+    const [c1] = await api.getTransactions(
+      accountC.id,
+      '2016-12-07',
+      '2016-12-07',
+    );
+    expect(c1.category).toBe(food?.id);
+  });
+
   // apis: importBudget
   test('importBudget rejects with an Error on failure', async () => {
     await expect(api.importBudget('/does/not/exist.zip')).rejects.toThrow(
