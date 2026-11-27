@@ -1,6 +1,7 @@
 import { aqlQuery } from '#server/aql';
 import * as db from '#server/db';
 import { loadMappings } from '#server/db/mappings';
+import { setSyncingMode } from '#server/sync';
 // @ts-strict-ignore
 import { q } from '#shared/query';
 import { extractTagsFromText, makeExactTagSetQueryFilter } from '#shared/tags';
@@ -1338,6 +1339,32 @@ describe('Learning categories', () => {
 
     expect(getRules().length).toBe(1);
     expect(getRules()[0].conditions[0].op).toBe('oneOf');
+  });
+
+  test('reuses a rule learned earlier in an import', async () => {
+    await loadData();
+    // Import mode skips the sync listeners that keep the in-memory rules current
+    const prevMode = setSyncingMode('import');
+    try {
+      const trans = {
+        date: '2016-12-01',
+        account: 'acct',
+        payee: 'foo',
+        category: 'food',
+      };
+      for (const id of ['one', 'two', 'three']) {
+        await db.insertTransaction({ ...trans, id });
+      }
+      await updateCategoryRules([{ ...trans, id: 'three' }]);
+
+      await db.insertTransaction({ ...trans, id: 'four' });
+      await updateCategoryRules([{ ...trans, id: 'four' }]);
+    } finally {
+      setSyncingMode(prevMode);
+    }
+
+    const rows = await db.all('SELECT id FROM rules WHERE tombstone = 0');
+    expect(rows).toHaveLength(1);
   });
 
   test('creates a rule if a "one of" rule sets a different category', async () => {

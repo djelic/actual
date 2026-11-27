@@ -29,7 +29,7 @@ import {
   extractBalanceOfLiterals,
   resolveAccountIdForBalanceOf,
 } from '#server/rules/balanceOfFormula';
-import { addSyncListener, batchMessages } from '#server/sync';
+import { addSyncListener, batchMessages, checkSyncingMode } from '#server/sync';
 import {
   addDays,
   currentDay,
@@ -187,27 +187,30 @@ export function makeRule(data) {
   return rule;
 }
 
-export async function loadRules() {
-  resetState();
-
-  const rules = await db.all<db.DbRule>(`
+async function readRulesFromDb() {
+  const rows = await db.all<db.DbRule>(`
     SELECT * FROM rules
       WHERE conditions IS NOT NULL AND actions IS NOT NULL AND tombstone = 0
   `);
 
-  for (let i = 0; i < rules.length; i++) {
-    const desc = rules[i];
-    // These are old stages, can be removed before release
-    if (desc.stage === 'cleanup' || desc.stage === 'modify') {
-      desc.stage = 'pre';
-    }
+  return rows
+    .map(desc => {
+      // These are old stages, can be removed before release
+      if (desc.stage === 'cleanup' || desc.stage === 'modify') {
+        desc.stage = 'pre';
+      }
+      return makeRule(desc);
+    })
+    .filter(Boolean);
+}
 
-    const rule = makeRule(desc);
-    if (rule) {
-      allRules.set(rule.id, rule);
-      firstcharIndexer.index(rule);
-      payeeIndexer.index(rule);
-    }
+export async function loadRules() {
+  resetState();
+
+  for (const rule of await readRulesFromDb()) {
+    allRules.set(rule.id, rule);
+    firstcharIndexer.index(rule);
+    payeeIndexer.index(rule);
   }
 
   if (unlistenSync) {
@@ -843,8 +846,8 @@ function* getIsSetterRules(
   condField,
   actionField,
   { condValue, actionValue }: { condValue?: string; actionValue?: string },
+  rules = getRules(),
 ) {
-  const rules = getRules();
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
 
@@ -870,8 +873,8 @@ function* getOneOfSetterRules(
   condField,
   actionField,
   { condValue, actionValue }: { condValue?: string; actionValue: string },
+  rules = getRules(),
 ) {
-  const rules = getRules();
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
 
@@ -1002,12 +1005,24 @@ export async function updateCategoryRules(transactions) {
     }
   }
 
+  // Import mode writes rules straight to the db without running sync
+  // listeners, so the in-memory rules miss ones learned earlier in the import.
+  // Read them from the db, but leave the in-memory rules alone: applying
+  // learned rules would recategorise the rest of the imported transactions.
+  const rules = checkSyncingMode('import')
+    ? await readRulesFromDb()
+    : getRules();
+
   await batchMessages(async () => {
     for (const [payeeId, category] of categoriesToSet.entries()) {
       const ruleSetters = [
-        ...getIsSetterRules(null, 'payee', 'category', {
-          condValue: payeeId,
-        }),
+        ...getIsSetterRules(
+          null,
+          'payee',
+          'category',
+          { condValue: payeeId },
+          rules,
+        ),
       ];
 
       if (ruleSetters.length > 0) {
@@ -1027,10 +1042,13 @@ export async function updateCategoryRules(transactions) {
           }
         }
       } else if (
-        !getOneOfSetterRules(null, 'payee', 'category', {
-          condValue: payeeId,
-          actionValue: category,
-        }).next().value
+        !getOneOfSetterRules(
+          null,
+          'payee',
+          'category',
+          { condValue: payeeId, actionValue: category },
+          rules,
+        ).next().value
       ) {
         // No existing rules (and no "one of" rule that already sets this
         // category for the payee), so create one
